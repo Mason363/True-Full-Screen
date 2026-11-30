@@ -83,11 +83,16 @@ private func isSettable(_ window: AXUIElement, _ attribute: String) -> Bool {
     return AXUIElementIsAttributeSettable(window, attribute as CFString, &settable) == .success && settable.boolValue
 }
 
+/// Whether a window's app still knows it, busy or not. Not while its display is asleep, when one on
+/// the stage is unknown to its app until the display wakes.
+private func isKnown(_ window: AXUIElement) -> Bool {
+    var role: CFTypeRef?
+    return AXUIElementCopyAttributeValue(window, kAXRoleAttribute as CFString, &role) != .invalidUIElement
+}
+
 /// Whether a window is gone, closed or with its app, as against its app being too busy to answer.
 private func isGone(_ window: AXUIElement, of pid: pid_t) -> Bool {
-    var role: CFTypeRef?
-    return kill(pid, 0) != 0 && errno == ESRCH
-        || AXUIElementCopyAttributeValue(window, kAXRoleAttribute as CFString, &role) == .invalidUIElement
+    kill(pid, 0) != 0 && errno == ESRCH || !isKnown(window)
 }
 
 /// Whether a window keeps a size of its own across or down, as System Settings does its width. Its
@@ -1818,6 +1823,12 @@ final class Stage: NSObject, SCStreamOutput, FenceDelegate {
         feed.clear()
     }
 
+    /// Starts the live picture anew: macOS stops it for good as the displays go to sleep.
+    func restartCapture() {
+        stopCapture()
+        startCapture()
+    }
+
     /// Starts the live picture. Returns whether it did.
     private func capture() async -> Bool {
         var target: SCDisplay?
@@ -2582,6 +2593,15 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Where windows were when their app quit in full screen, by bundle ID, to put them back on relaunch.
     private var homes: [String: CGRect] = [:]
     private var termination: DispatchSourceSignal?
+    /// No one's there: the displays are asleep, the screen is locked. A window on the stage is unknown
+    /// to its app meanwhile, as if closed, and the picture stops: nothing is asked or moved until
+    /// someone's back.
+    private var away = false
+    private var returning = false
+    private var sleeping = false
+    /// Windows in true full screen when the panel went (the lid closed), which takes the stage down:
+    /// they go back into it once the panel is back.
+    private var folded: [(window: AXUIElement, pid: pid_t, id: CGWindowID, sized: Bool)] = []
 
     private var enabled: Bool {
         get { defaults.object(forKey: "enabled") as? Bool ?? true }
@@ -2695,8 +2715,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         workspace.addObserver(self, selector: #selector(launched), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        DistributedNotificationCenter.default().addObserver(
-            self, selector: #selector(accessibilityChanged), name: NSNotification.Name("com.apple.accessibility.api"), object: nil)
+        let distributed = DistributedNotificationCenter.default()
+        distributed.addObserver(self, selector: #selector(accessibilityChanged), name: NSNotification.Name("com.apple.accessibility.api"), object: nil)
+        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            workspace.addObserver(self, selector: #selector(wentAway), name: name, object: nil)
+        }
+        for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            workspace.addObserver(self, selector: #selector(cameBack), name: name, object: nil)
+        }
+        distributed.addObserver(self, selector: #selector(wentAway), name: NSNotification.Name("com.apple.screenIsLocked"), object: nil)
+        distributed.addObserver(self, selector: #selector(cameBack), name: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil)
 
         getReady()
 
@@ -2805,7 +2833,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func screensChanged() {
         publish()
         targets.forEach { $0.standIn.pin() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.getReady() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            self.getReady()
+            self.unfold()
+        }
         guard let stage else { return }
         // The panel went away (lid closed). With nothing left to show the stage on, macOS would move
         // every window and Space onto it, so take it down at once.
@@ -2815,15 +2846,115 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async { stage.displaysChanged() }
             return
         }
+        fold(stage, "panel gone")
+    }
+
+    /// Takes the stage down at once, whatever's on it. Its windows are noted, to go back into true
+    /// full screen once there's a panel to show them on again.
+    private func fold(_ stage: Stage, _ why: String) {
         for target in targets {
+            if !target.leaving { folded.append((target.window, target.pid, target.id, target.sized)) }
             if target.sized { setSize(target.window, target.home.size) } else { setFullScreen(target.window, false) }
-            drop(target, "panel gone")
+            drop(target, why)
         }
         beat(false)
         stage.close()
         if self.stage === stage { self.stage = nil }
         retireDisplay()
         defaults.set(false, forKey: "staged")
+    }
+
+    /// Puts the windows that were in true full screen when the panel went back into it, now that
+    /// it's here and someone's there to see it. Each is asked once, and only if it's back on the panel.
+    private func unfold() {
+        guard !folded.isEmpty, !away, absence == nil, !terminating, let screen = NSScreen.notched else { return }
+        let waiting = folded
+        folded = []
+        guard enabled, allowed else { return }
+        let panel = CGDisplayBounds(screen.displayID)
+        Task {
+            for entry in waiting {
+                guard let app = NSRunningApplication(processIdentifier: entry.pid), !app.isTerminated, !leavesOut(app) else { continue }
+                // Its app may know it by another name by now.
+                let found: AXUIElement? = await apart {
+                    let window = isStandardWindow(entry.window) ? entry.window
+                        : windows(of: entry.pid).first { entry.id != 0 && windowID(of: $0) == entry.id }
+                    guard let window, isStandardWindow(window), let rect = frame(of: window),
+                          panel.contains(CGPoint(x: rect.midX, y: rect.midY)) else { return nil }
+                    return window
+                }
+                guard let window = found else { continue }
+                note("back into true full screen: \(app.bundleIdentifier ?? "?")")
+                // Left in its own full screen as the stage went, it isn't there by its own choice.
+                leftAlone.removeAll { CFEqual($0.window, window) }
+                await takeOver(window, pid: entry.pid, sized: entry.sized)
+            }
+        }
+    }
+
+    /// Why no one's there to show anything to, if no one is.
+    private var absence: String? {
+        if sleeping { return "asleep" }
+        if CGDisplayIsAsleep(CGMainDisplayID()) != 0 { return "displays asleep" }
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        if session?["CGSSessionScreenIsLocked"] as? Bool == true { return "screen locked" }
+        if session?[kCGSessionOnConsoleKey as String] as? Bool == false { return "another user's turn" }
+        return nil
+    }
+
+    @objc private func wentAway(_ notification: Notification) {
+        if notification.name == NSWorkspace.willSleepNotification { sleeping = true }
+        stepAway(absence ?? "so it's said")
+    }
+
+    @objc private func cameBack(_ notification: Notification) {
+        // Awake, whichever of them says so.
+        sleeping = false
+        comeBack()
+    }
+
+    /// Everything holds still, and the pointer goes back to the panel, where the lock screen is.
+    private func stepAway(_ why: String) {
+        guard !away else { return }
+        away = true
+        note("away: \(why)")
+        lastLive = nil
+        targets.forEach { $0.standIn.hold() }
+        stage?.hold(pointer: false)
+    }
+
+    /// Someone's back. Once the windows in true full screen are known to their apps again, a moment
+    /// after their display wakes, the picture starts anew and everything is looked at again.
+    private func comeBack() {
+        guard away, !returning, absence == nil else { return }
+        returning = true
+        Task {
+            defer { returning = false }
+            let started = ContinuousClock.now
+            let live = { [self] in !closing && !targets.isEmpty }
+            if let stage, live() { stage.restartCapture() }
+            var unknown: [String] = []
+            repeat {
+                try? await Task.sleep(for: .milliseconds(50))
+                // Gone again meanwhile.
+                guard absence == nil else { return }
+                let windows = targets.map { ($0.window, $0.app ?? "?") }
+                unknown = await apart { windows.filter { !isKnown($0.0) }.map(\.1) }
+            } while !unknown.isEmpty && started.duration(to: .now) < .seconds(5)
+            guard away, absence == nil else { return }
+            away = false
+            note("back after \(Int(started.duration(to: .now) / .milliseconds(1))) ms\(unknown.isEmpty ? "" : ", still unknown to their apps: \(unknown)")")
+            if let stage, CGDisplayIsOnline(stage.id) == 0 {
+                // The stage didn't make it through sleep: its windows are on the panel by now, or about to be.
+                fold(stage, "virtual display gone")
+                try? await Task.sleep(for: .seconds(2))
+            } else if let stage, live(), await stage.capturing?.value != true {
+                // Its display wasn't awake yet.
+                stage.restartCapture()
+            }
+            update()
+            unfold()
+        }
     }
 
     @objc private func accessibilityChanged() {
@@ -3103,6 +3234,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// its way into full screen keeping its app too busy to answer at once.
     private func adoptFullScreenWindow() {
         noteArrivals()
+        guard !away else { return }
         guard !adopting else {
             adoptDue = true
             return
@@ -3249,7 +3381,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// changed that nothing announced. Only cheap questions, none to the apps.
     private func beat(_ on: Bool) {
         if on, heartbeat == nil {
-            let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.follow() } }
+            let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    // Should nothing have said someone's back.
+                    if self.away { self.comeBack() } else { self.follow() }
+                }
+            }
             timer.tolerance = 0.05
             RunLoop.main.add(timer, forMode: .common)
             heartbeat = timer
@@ -3264,6 +3402,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// server, since Accessibility leaves out windows in Spaces not showing. Returns whether any were.
     @discardableResult
     private func sweep(_ stage: Stage) -> Bool {
+        // Not while no one's there: a window there can't be asked anything then.
+        guard !away || terminating else { return false }
         let handled = Set(targets.map(\.id) + entering.map(windowID(of:)))
         // The targets' own full screen Spaces, title bars and all, stay as they are.
         let theirs = spaces(of: targets.map(\.id))
@@ -3440,7 +3580,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func activated(_ notification: Notification) {
         // Switched to from elsewhere (⌘Tab, the Dock): its Space comes up, as any full screen app's does.
-        if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, !missionControl, !swiping {
+        if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, !away, !missionControl, !swiping {
             let candidates = targets.filter { $0.pid == app.processIdentifier && $0.ready && !$0.leaving }
             if !candidates.isEmpty {
                 Task {
@@ -3462,7 +3602,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let elsewhere = { [self] in
             entering.isEmpty && StandIn.moving == 0 && targets.allSatisfy { !$0.leaving && (!$0.standIn.isCurrent || $0.pid == pid) }
         }
-        guard !missionControl, !swiping, Date() >= heldUntil, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+        guard !away, !missionControl, !swiping, Date() >= heldUntil, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
               elsewhere() else { return }
         let candidates = targets.filter { $0.pid == pid && $0.ready && !$0.leaving }
         guard !candidates.isEmpty else { return }
@@ -3478,11 +3618,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// A target's window resized: out of full screen there, it goes home now rather than in a moment,
     /// before the stage shows much of its way out.
     fileprivate func resized(_ window: AXUIElement) {
-        guard let target = targets.first(where: { CFEqual($0.window, window) }), target.ready, !target.sized, !target.leaving else { return }
+        guard !away, let target = targets.first(where: { CFEqual($0.window, window) }), target.ready, !target.sized, !target.leaving else { return }
         Task {
             // Asked off the main thread: its app may be busy with another of its windows, and waiting on
-            // it would stall a stand-in on its way in or out.
-            guard await apart({ fullScreen(window) }) == false else { return }
+            // it would stall a stand-in on its way in or out. Only one that says so itself: one on a
+            // display going to sleep says nothing.
+            guard await apart({ isOutOfFullScreen(window) }), !away, absence == nil else { return }
             leave(window, "out of full screen")
         }
     }
@@ -3506,6 +3647,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func update() {
+        // Nothing while no one's there, which may show here before it's said: a window on the stage
+        // would be taken for closed. Quitting still hands windows back.
+        if !terminating {
+            if let absence { return stepAway(absence) }
+            guard !away else { return comeBack() }
+        }
         // The picture follows a Space change at once; the apps are asked about their windows after.
         follow(now: true)
         CATransaction.flush()
@@ -3522,7 +3669,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // Out of full screen there, from its own menu or keyboard: home it goes. Not while its app is
         // too busy to say.
-        for target in targets where target.ready && !target.sized && !target.leaving && fullScreen(target.window) == false {
+        for target in targets where target.ready && !target.sized && !target.leaving && isOutOfFullScreen(target.window) {
             leave(target.window, "out of full screen")
         }
         // Nothing that could move windows about while Mission Control is up.
@@ -3551,7 +3698,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// its window. The stage is shown only then, so a Space change or Mission Control there is never
     /// seen. `now` when something just happened, rather than on the heartbeat.
     private func follow(now: Bool = false) {
-        guard let stage, entering.isEmpty, !closing else { return }
+        guard !away || terminating, let stage, entering.isEmpty, !closing else { return }
         let hidden = { (target: Target) in NSRunningApplication(processIdentifier: target.pid)?.isHidden == true }
         // Hidden with its app (⌘H): it goes from the panel, as the app's own full screen would.
         if !targets.isEmpty, targets.allSatisfy(hidden), !NSApp.isHidden { NSApp.hide(nil) }
@@ -3691,7 +3838,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Mission Control shows the panel's Spaces, the stand-ins' among them, so let the pointer
     /// go there and keep the stage's own Mission Control out of the picture.
     fileprivate func windowsChanged() {
-        guard !closing, stage != nil else { return }
+        guard !away, !closing, stage != nil else { return }
         // Not while a stand-in is on its way in or out, when windows change by the dozen: every look
         // asks the window server, which has that way to draw, and keeps this thread waiting on it.
         // Once it's there.

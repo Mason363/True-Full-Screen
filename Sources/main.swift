@@ -261,8 +261,15 @@ private func activeDisplays() -> [CGDirectDisplayID] {
     return Array(ids.prefix(Int(count)))
 }
 
+/// How long the hand's own moves are held back after the pointer's moved: none, around a warp.
+private let setSuppression = dlsym(dlopen(nil, RTLD_NOW), "CGSetLocalEventsSuppressionInterval")
+    .map { unsafeBitCast($0, to: (@convention(c) (CFTimeInterval) -> Int32).self) }
+
+/// Moves the pointer, without holding back the hand's moves after it, which would freeze it a moment.
 private func warp(_ point: CGPoint) {
+    _ = setSuppression?(0)
     CGWarpMouseCursorPosition(point)
+    _ = setSuppression?(0.25)
     CGAssociateMouseAndMouseCursorPosition(1)
 }
 
@@ -561,8 +568,6 @@ private let inputLoop = runLoopThread("TrueFullScreen.input")
 /// For the keys for full screen: every key press waits on it, so it's kept apart from the clicks,
 /// which can wait on an app.
 private let keyLoop = runLoopThread("TrueFullScreen.keys")
-/// Whether a stage is holding the pointer, for anything else that would move it.
-private let pointerFenced = Locked(false)
 
 private func add(_ taps: [CFMachPort], to loop: CFRunLoop) {
     for tap in taps { CFRunLoopAddSource(loop, CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes) }
@@ -1151,6 +1156,8 @@ private let currentCursorSeed = dlsym(skyLight, "SLSCurrentCursorSeed").map { un
 private let cursorIsVisible = dlsym(dlopen(nil, RTLD_NOW), "CGCursorIsVisible").map { unsafeBitCast($0, to: (@convention(c) () -> UInt32).self) }
 private let getCursorScale = dlsym(skyLight, "SLSGetCursorScale")
     .map { unsafeBitCast($0, to: (@convention(c) (Int32, UnsafeMutablePointer<Float>) -> Int32).self) }
+private let getWindowAlpha = dlsym(skyLight, "SLSGetWindowAlpha")
+    .map { unsafeBitCast($0, to: (@convention(c) (Int32, UInt32, UnsafeMutablePointer<Float>) -> Int32).self) }
 
 /// The pointer, drawn on the panel where it is on the stage, as soon as it moves: the stage's own
 /// picture of it would trail a few frames behind. It's moved from the pointer thread straight
@@ -1205,8 +1212,9 @@ final class Sprite: @unchecked Sendable {
             alpha = -1
             lock.unlock()
             apply()
-            // Its look can change while it stands still too: typing hides it, apps swap it.
-            let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.look() }
+            // Its look can change while it stands still too: typing hides it, apps swap it. First soon
+            // after it's ordered in, when AppKit puts its own alpha back.
+            let timer = Timer(fire: Date(timeIntervalSinceNow: 0.03), interval: 0.1, repeats: true) { [weak self] _ in self?.look(checking: true) }
             RunLoop.main.add(timer, forMode: .common)
             self.timer = timer
         } else if !on, timer != nil {
@@ -1256,12 +1264,17 @@ final class Sprite: @unchecked Sendable {
     }
 
     /// Follows the pointer's visibility, and has the main thread take on a new look. From any
-    /// thread, as often as it likes: both questions take microseconds.
-    func look() {
+    /// thread, as often as it likes: both questions take microseconds. `checking` to make sure it
+    /// shows as it was last set to: the first time a window comes on screen, AppKit puts its own
+    /// alpha back a few milliseconds later, over what was set meanwhile, and the pointer stayed
+    /// unseen until it was next hidden and shown.
+    func look(checking: Bool = false) {
         lock.lock()
         defer { lock.unlock() }
         guard id != 0 else { return }
         hidden = cursorIsVisible?() == 0
+        var actual: Float = 0
+        if checking, alpha >= 0, getWindowAlpha?(connection, id, &actual) == 0, actual != alpha { alpha = -1 }
         applyLocked()
         guard !asked, let current = currentCursorSeed?(), current != seed else { return }
         asked = true
@@ -1383,6 +1396,9 @@ final class Fence: @unchecked Sendable {
     /// pointer goes there instead of through it to the stage.
     private var openings: [CGRect] = []
     private var visiting = false
+    /// Out on another display, gone over an edge of the stage where one meets the panel's same edge,
+    /// as it would from the panel: back onto the stage once it's back on the panel.
+    private var elsewhere = false
     /// How far down the stage the panel's picture starts: below the menu bar, where a window sized
     /// to fill sits. 0 for full screen windows.
     private var top: CGFloat = 0
@@ -1444,7 +1460,12 @@ final class Fence: @unchecked Sendable {
     func setOpenings(_ rects: [CGRect]) { locked { openings = rects } }
 
     /// Displays came, went or moved, the stage among them.
-    func place(bounds: CGRect, others: [CGRect]) { locked { self.bounds = bounds; self.others = others } }
+    func place(bounds: CGRect, others: [CGRect]) {
+        locked {
+            self.bounds = bounds
+            self.others = others
+        }
+    }
 
     /// Arms ⌃⌘F, while a window sized to fill is in front.
     func armExit(_ on: Bool) { locked { exitArmed = on } }
@@ -1471,7 +1492,8 @@ final class Fence: @unchecked Sendable {
     }
 
     /// Moves the pointer onto the stage and keeps it there, or back to the same spot on the panel.
-    /// Not onto it during a swipe, or just after a key for Mission Control or Spaces.
+    /// Not onto it during a swipe, or just after a key for Mission Control or Spaces, nor from
+    /// another display: it comes onto the stage as it comes onto the panel.
     func hold(_ on: Bool) {
         lock.lock()
         if on, swiping || CFAbsoluteTimeGetCurrent() < releasedUntil {
@@ -1479,39 +1501,55 @@ final class Fence: @unchecked Sendable {
             return
         }
         confined = on
-        pointerFenced { $0 = on }
         let point = pointer()
+        elsewhere = on && !panel.contains(point) && !bounds.contains(point) && others.contains { $0.contains(point) }
         if on, visiting, panel.contains(point), openings.contains(where: { $0.contains(point) }) {
             lock.unlock()
             return
         }
         visiting = false
         var spot = point
-        if on, !shownLocked.contains(point) {
+        if on, !elsewhere, !shownLocked.contains(point) {
             spot = panel.contains(point) ? onStage(point) : CGPoint(x: shownLocked.midX, y: shownLocked.midY)
             warpLocked(spot)
         } else if !on, bounds.contains(point) {
             warpLocked(clamp(onPanel(point), into: panel))
         }
         let onPanel = onPanel(spot)
+        let shows = on && !elsewhere
         // Away from the stage's top edge, its menu bar goes, and with it the view of it.
-        let menuBarGone = !on && offset != top
+        let menuBarGone = !shows && offset != top
         if menuBarGone { offset = top }
         lock.unlock()
-        if on { sprite.show(at: onPanel) } else { sprite.hide() }
+        if shows { sprite.show(at: onPanel) } else { sprite.hide() }
         if menuBarGone { notify { $0.fenceMovedPicture() } }
     }
 
     /// The stage touches the other displays at a corner, which the pointer could slip through:
-    /// keep it on the stage while it's in front, and off it otherwise.
-    fileprivate func moved(_ point: CGPoint) {
+    /// keep it on the stage while it's in front, and off it otherwise. Past an edge of the stage,
+    /// over it goes to a display along the panel's same edge, as from the panel.
+    fileprivate func moved(_ point: CGPoint, by delta: CGPoint) {
         lock.lock()
         let now = CFAbsoluteTimeGetCurrent()
+        if confined, elsewhere || visiting && !panel.contains(point) && !bounds.contains(point) {
+            let back = roam(point, at: now)
+            lock.unlock()
+            if let back { sprite.show(at: back) }
+            return
+        }
         if confined, !visiting, top > 0, now >= quietUntil, let to = revealMenuBar(point) {
             let spot = onPanel(to)
             lock.unlock()
             sprite.show(at: spot)
             notify { $0.fenceMovedPicture() }
+            return
+        }
+        let before = offset
+        if confined, !visiting, now >= quietUntil, goesOver(point, by: delta) {
+            let menuBarGone = offset != before
+            lock.unlock()
+            sprite.hide()
+            if menuBarGone { notify { $0.fenceMovedPicture() } }
             return
         }
         var show: CGPoint?
@@ -1548,6 +1586,51 @@ final class Fence: @unchecked Sendable {
         if hide { sprite.hide() } else if let show { sprite.show(at: show) }
     }
 
+    /// Pushed past an edge of the stage where another display meets the panel's same edge: over it
+    /// goes, to where it would be from the panel. Returns whether it went.
+    private func goesOver(_ point: CGPoint, by delta: CGPoint) -> Bool {
+        // Only where the stage stops it.
+        guard delta.x < 0 && point.x < bounds.minX + 1 || delta.x > 0 && point.x >= bounds.maxX - 1
+                || delta.y < 0 && point.y < bounds.minY + 1 || delta.y > 0 && point.y >= bounds.maxY - 1 else { return false }
+        let from = onPanel(clamp(point, into: shownLocked))
+        let to = CGPoint(x: from.x + delta.x, y: from.y + delta.y)
+        guard !panel.contains(to) else { return false }
+        // Straight over, or along the edge a little past a corner.
+        let landing = [to, CGPoint(x: min(max(to.x, panel.minX), panel.maxX - 1), y: to.y),
+                       CGPoint(x: to.x, y: min(max(to.y, panel.minY), panel.maxY - 1))].first { spot in
+            !panel.contains(spot) && others.contains { $0.contains(spot) }
+        }
+        guard let landing else { return false }
+        elsewhere = true
+        offset = top
+        warpLocked(landing)
+        return true
+    }
+
+    /// Out on another display: back onto the stage as it comes onto the panel, and off the stage
+    /// should it slip onto it through a corner. Returns where it shows on the panel once back.
+    private func roam(_ point: CGPoint, at now: CFAbsoluteTime) -> CGPoint? {
+        elsewhere = true
+        visiting = false
+        if panel.contains(point) {
+            // Just over the top of a display below, it's still where that display's menu bar comes in.
+            if others.contains(where: { point.x >= $0.minX && point.x < $0.maxX && point.y < $0.minY && point.y >= $0.minY - revealReach }) {
+                return nil
+            }
+            elsewhere = false
+            visiting = openings.contains { $0.contains(point) }
+            if visiting { return nil }
+            warpLocked(onStage(point))
+            return point
+        }
+        // Events from before a move still carry the old spot.
+        if bounds.contains(point), now >= quietUntil {
+            let display = others.min { distance(point, to: $0) < distance(point, to: $1) } ?? panel
+            warpLocked(clamp(point, into: display))
+        }
+        return nil
+    }
+
     /// A window sized to fill sits below the stage's menu bar, out of the picture. Pushing past the
     /// top edge brings the menu bar in, as over full screen windows, until the pointer moves well
     /// below it again. The pointer keeps its spot on the panel either way. Returns where it went.
@@ -1572,7 +1655,8 @@ final class Fence: @unchecked Sendable {
         guard event.getIntegerValueField(gestureKind) == dockSwipe else { return }
         lock.lock()
         var started: Bool?
-        if !swiping, confined {
+        // Out on another display, a swipe between Spaces is that display's own.
+        if !swiping, confined, !elsewhere || event.getIntegerValueField(gestureMotion) == vertical {
             swiping = true
             started = event.getIntegerValueField(gestureMotion) == vertical
         }
@@ -1651,7 +1735,7 @@ private let fenceCallback: CGEventTapCallBack = { _, type, event, info in
     case .keyDown:
         if fence.key(event) { return nil }
     case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
-        fence.moved(event.location)
+        fence.moved(event.location, by: CGPoint(x: event.getDoubleValueField(.mouseEventDeltaX), y: event.getDoubleValueField(.mouseEventDeltaY)))
     default:
         fence.gesture(event)
     }
@@ -2351,46 +2435,63 @@ private let inputCallback: CGEventTapCallBack = { _, type, event, info in
 
 /// The virtual display's maker, as it tells macOS.
 private let stageVendor: UInt32 = 0x5446
-/// How far the pointer is pushed on past a top edge it stops at before it goes over after all.
-private let pushThrough: CGFloat = 100
+/// How far either side of a display's top edge, along a display above, the pointer brings that
+/// display's hidden menu bar in, once it stays there a moment (~75 ms; macOS 27.2's MenuBarAgent).
+private let revealReach: CGFloat = 4
+/// How far below such an edge a pointer coming to rest is taken up into that reach.
+private let restReach: CGFloat = 30
+/// How long the pointer is still before it counts as at rest.
+private let restTime: CFTimeInterval = 0.08
+private let getSpaceMenuBarReveal = dlsym(skyLight, "SLSGetSpaceMenuBarReveal")
+    .map { unsafeBitCast($0, to: (@convention(c) (UInt64) -> Double).self) }
 
-/// Whether a display's menu bar stays out of the way until the pointer comes to its top: over a
-/// full screen window, unless it's set to show there, or on the desktop, if it's set to hide there.
-private func hidesMenuBar(_ display: CGDirectDisplayID) -> Bool {
+/// Whether a display's menu bar is out of the way right now: over a full screen window, unless
+/// it's set to show there, or on the desktop, if it's set to hide there, and not brought in.
+private func menuBarHidden(_ display: CGDirectDisplayID) -> Bool {
     guard let displays = copyManagedDisplaySpaces?(connection)?.takeRetainedValue() as? [[String: Any]] else { return false }
     let id = identifier(of: display)
     // One for all of them, when displays don't have Spaces of their own.
     guard let match = displays.first(where: { $0["Display Identifier"] as? String == id }) ?? (displays.count == 1 ? displays.first : nil),
           let current = match["Current Space"] as? [String: Any] else { return false }
+    if let space = current["ManagedSpaceID"] as? Int, let getSpaceMenuBarReveal, getSpaceMenuBarReveal(UInt64(space)) >= 0.5 { return false }
     let setting = { (key: String) in CFPreferencesCopyAppValue(key as CFString, kCFPreferencesAnyApplication) as? Bool }
     if current["type"] as? Int == 4 { return setting("AppleMenuBarVisibleInFullscreen") != true }
     return setting("_HIHideMenuBar") == true
 }
 
-/// A display's top edge that runs along another display above it isn't an edge at all: the pointer
-/// goes straight on over, and the menu bar and title bar of a full screen window there, which come in
-/// only once it rests at the very top, never do. Where they would, the pointer stops at that edge as
-/// at any other, and goes over once pushed on a little further. On the input thread.
-final class TopEdges: @unchecked Sendable {
-    struct State {
-        var enabled = true
-        /// Every display but the stage, which keeps its own top edge clear.
-        var displays: [(id: CGDirectDisplayID, rect: CGRect)] = []
-    }
+private func display(at point: CGPoint) -> CGDirectDisplayID {
+    var id: CGDirectDisplayID = 0
+    var count: UInt32 = 0
+    CGGetDisplaysWithPoint(point, 1, &id, &count)
+    return count == 0 ? 0 : id
+}
 
-    let state = Locked(State())
+/// A display's top edge that runs along another display above it isn't an edge at all: the pointer
+/// goes straight on over, and that display's hidden menu bar comes in only if it stays a moment
+/// within a few points of the edge. Come to rest a little further down, and it's taken up there,
+/// once each time it comes near. A moving pointer is never held. On the input thread.
+final class TopReach: @unchecked Sendable {
+    let enabled = Locked(true)
     private var tap: CFMachPort?
-    /// The input thread's.
-    private var previous = CGPoint.zero
-    private var held: (edge: CGRect, push: CGFloat, since: CFAbsoluteTime, last: CFAbsoluteTime)?
+    private var timer: CFRunLoopTimer?
+    /// The input thread's: where it may be coming to rest, and whether it's been taken up since it
+    /// came near.
+    private var resting: CGPoint?
+    private var taken = false
 
     func install() {
         guard tap == nil, AXIsProcessTrusted() else { return }
-        // Moves only: something dragged goes over as it always has.
+        // Moves only: nothing is taken up while dragged.
         tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
                                 eventsOfInterest: 1 << CGEventType.mouseMoved.rawValue,
-                                callback: topEdgeCallback, userInfo: Unmanaged.passUnretained(self).toOpaque())
-        if let tap { add([tap], to: inputLoop) }
+                                callback: topReachCallback, userInfo: Unmanaged.passUnretained(self).toOpaque())
+        guard let tap else { return }
+        let timer = CFRunLoopTimerCreateWithHandler(nil, CFAbsoluteTimeGetCurrent() + 1e9, 1e9, 0, 0) { [weak self] _ in
+            self?.rested()
+        }
+        self.timer = timer
+        CFRunLoopAddTimer(inputLoop, timer, .commonModes)
+        add([tap], to: inputLoop)
     }
 
     fileprivate func moved(_ type: CGEventType, _ event: CGEvent) {
@@ -2399,51 +2500,33 @@ final class TopEdges: @unchecked Sendable {
             return
         }
         let point = event.location
-        let from = previous
-        previous = point
-        let state = state { $0 }
-        // A stage holding the pointer has it all to itself.
-        guard state.enabled, !pointerFenced({ $0 }) else {
-            held = nil
-            return
-        }
-        let now = CFAbsoluteTimeGetCurrent()
-        let upward = max(0, -CGFloat(event.getDoubleValueField(.mouseEventDeltaY)))
-        if var hold = held {
-            let edge = hold.edge
-            if point.y < edge.minY, point.x >= edge.minX, point.x < edge.maxX {
-                // Pushed on up: over it goes, once pushed far enough for long enough. A rest in between,
-                // and the push starts over.
-                if now - hold.last > 0.5 { (hold.push, hold.since) = (0, now) }
-                hold.push += upward
-                hold.last = now
-                guard hold.push < pushThrough || now - hold.since < 0.25 else {
-                    held = nil
-                    return
-                }
-                held = hold
-                return stop(at: CGPoint(x: point.x, y: edge.minY))
-            }
-            // Along the top, where the menu bar comes in, it stays ready to stop again.
-            if edge.contains(point), point.y < edge.minY + 60 { return }
-            held = nil
-        }
-        // Up through a display's top edge, into one above it, where that display's menu bar would come in.
-        guard point.y < from.y, let edge = state.displays.first(where: { $0.rect.contains(from) }), !edge.rect.contains(point),
-              point.y < edge.rect.minY, point.x >= edge.rect.minX, point.x < edge.rect.maxX,
-              state.displays.contains(where: { $0.rect.contains(point) }), hidesMenuBar(edge.id) else { return }
-        held = (edge.rect, upward, now, now)
-        stop(at: CGPoint(x: point.x, y: edge.rect.minY))
+        let screen = display(at: point)
+        let bounds = CGDisplayBounds(screen)
+        let depth = point.y - bounds.minY
+        // The built-in display's menu bar comes in anywhere across its own height, and the stage
+        // keeps its top edge clear.
+        let near = enabled { $0 } && screen != 0 && depth < restReach && CGDisplayIsBuiltin(screen) == 0
+            && CGDisplayVendorNumber(screen) != stageVendor && display(at: CGPoint(x: point.x, y: bounds.minY - 1)) != 0
+        if !near { taken = false }
+        resting = near && !taken && depth >= revealReach ? point : nil
+        if let timer { CFRunLoopTimerSetNextFireDate(timer, CFAbsoluteTimeGetCurrent() + (resting == nil ? 1e9 : restTime)) }
     }
 
-    private func stop(at point: CGPoint) {
-        warp(point)
-        previous = point
+    private func rested() {
+        guard let spot = resting, !taken else { return }
+        resting = nil
+        guard let now = CGEvent(source: nil)?.location, hypot(now.x - spot.x, now.y - spot.y) < 1,
+              !CGEventSource.buttonState(.combinedSessionState, button: .left),
+              !CGEventSource.buttonState(.combinedSessionState, button: .right) else { return }
+        let screen = display(at: spot)
+        guard screen != 0, menuBarHidden(screen) else { return }
+        taken = true
+        warp(CGPoint(x: spot.x, y: CGDisplayBounds(screen).minY + revealReach - 1))
     }
 }
 
-private let topEdgeCallback: CGEventTapCallBack = { _, type, event, info in
-    Unmanaged<TopEdges>.fromOpaque(info!).takeUnretainedValue().moved(type, event)
+private let topReachCallback: CGEventTapCallBack = { _, type, event, info in
+    Unmanaged<TopReach>.fromOpaque(info!).takeUnretainedValue().moved(type, event)
     return Unmanaged.passUnretained(event)
 }
 
@@ -2529,7 +2612,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let defaults = UserDefaults.standard
     private let clicks = Clicks()
-    private let topEdges = TopEdges()
+    private let topReach = TopReach()
     private var targets: [Target] = [] { didSet { publish() } }
     private var entering: [AXUIElement] = []
     private var ignored: [AXUIElement] = [] { didSet { publish() } }
@@ -2692,7 +2775,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         publish()
         clicks.install()
-        topEdges.install()
+        topReach.install()
         // Whatever is in full screen already was there before anything could be seen to ask for it.
         noteArrivals(unseen: true)
 
@@ -2773,11 +2856,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
             $0.panel = panel
             $0.panelID = panelID
         }
-        let displays = activeDisplays().filter { CGDisplayVendorNumber($0) != stageVendor }.map { (id: $0, rect: CGDisplayBounds($0)) }
-        topEdges.state {
-            $0.enabled = enabled
-            $0.displays = displays
-        }
+        topReach.enabled { $0 = enabled }
     }
 
     /// Windows of regular apps left beyond every display, where a stage was when this app last
@@ -2960,7 +3039,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func accessibilityChanged() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
             self.clicks.install()
-            self.topEdges.install()
+            self.topReach.install()
         }
     }
 

@@ -9,15 +9,15 @@
   <a href="https://github.com/Mason363/True-Full-Screen/releases/latest/download/True-Full-Screen.zip"><b>Download</b></a>
 </p>
 
-![True full screen on a MacBook](docs/yosemite.png)
+| Before | &nbsp;After&nbsp; |
+| :---: | :---: |
+| ![Maps in normal full screen](docs/maps-before.webp) | ![Maps in true full screen](docs/maps-after.webp) |
+| ![Wikipedia in normal full screen](docs/wikipedia-before.webp) | ![Wikipedia in true full screen](docs/wikipedia-after.webp) |
+| ![GameMaker in normal full screen](docs/gamemaker-before.webp) | ![GameMaker in true full screen](docs/gamemaker-after.webp) |
 
 Press the green button as usual, or ⌃⌘F. The menu bar and traffic lights still slide in at the top, and Mission Control, swipes and ⌘Tab work as with any full screen app.
 
-![Safari in true full screen](docs/wikipedia.png)
-
 Apps with no full screen of their own, like Photoshop, fill the screen too. ⌃⌘F, or the green button in the title bar that slides in, brings them back. Windows that can't be resized, like System Settings, keep their usual zoom.
-
-![Photoshop in true full screen](docs/photoshop.png)
 
 <p align="center"><img src="docs/menu.png" width="200" alt="Menu"></p>
 
